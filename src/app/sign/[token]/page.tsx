@@ -81,7 +81,9 @@ export default async function SigningPage({ params }: { params: Promise<{ token:
   const isCurrent = current?.id === found.recipient.id && canRecipientAct(found.envelope, found.recipient);
   const terminal = ["completed", "voided", "declined", "expired"].includes(envelopeStatus);
   const encodedToken = encodeURIComponent(token);
-  const documentSrc = `/api/sign/${encodedToken}/document`;
+  const documentSrc = `/api/sign/${encodedToken}/document?v=${encodeURIComponent(
+    found.envelope.originalSha256 || found.envelope.updatedAt || "1"
+  )}`;
   const myFields = (found.envelope.fields || []).filter((field) => field.recipientId === found.recipient.id);
   const recipientIndex = found.envelope.recipients.findIndex((r) => r.id === found.recipient.id);
   const accentColors = ["#4c00ff", "#047857", "#b45309", "#be123c", "#0369a1"];

@@ -5,6 +5,7 @@ import type { EnvelopeRecord } from "@/lib/types";
 import HistoryBackButton from "@/components/HistoryBackButton";
 import NewEnvelopeForm from "@/components/NewEnvelopeForm";
 import { canAccessOffice, canCreateEnvelopes, getSessionOffice, requireAdmin } from "@/lib/auth";
+import { isEnvelopeCorrectable } from "@/lib/bulkBatch";
 import { featureFlags } from "@/lib/featureFlags";
 import { readCategories } from "@/lib/categories";
 import { getEnvelopeById, readOffices } from "@/lib/store";
@@ -45,7 +46,11 @@ export default async function NewDocumentPage({
   let editEnvelope: EnvelopeRecord | null = null;
   if (draftId) {
     const envelope = await getEnvelopeById(draftId);
-    if (!envelope || !canAccessOffice(session, envelope.officeId) || envelope.status !== "draft") {
+    const editable =
+      envelope &&
+      canAccessOffice(session, envelope.officeId) &&
+      (envelope.status === "draft" || isEnvelopeCorrectable(envelope));
+    if (!editable || !envelope) {
       redirect("/agreements");
     }
     editEnvelope = envelope;
@@ -58,14 +63,18 @@ export default async function NewDocumentPage({
           <div>
             <p className="text-[11px] font-bold uppercase tracking-wide text-[#4c00ff]">
               {editEnvelope
-                ? "Step 1 of 3 · Document & recipients"
+                ? editEnvelope.bulkBatchId
+                  ? "Correct · Bulk batch"
+                  : "Step 1 of 3 · Correct"
                 : bulk === "1"
                   ? "Bulk send"
                   : "Step 1 of 3 · Upload & recipients"}
             </p>
             <h1 className="text-[20px] font-semibold text-[#212121]">
               {editEnvelope
-                ? "Edit document, recipients & message"
+                ? editEnvelope.bulkBatchId
+                  ? "Correct bulk send (one place for everyone)"
+                  : "Correct document, recipients & message"
                 : bulk === "1"
                   ? "Bulk send"
                   : "Upload a Document and Add Contract Recipients"}

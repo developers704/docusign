@@ -19,6 +19,7 @@ export type HomeActivityItem = {
   waitingCount?: number;
   recipients?: AgreementRecipientActivity[];
   canCorrect?: boolean;
+  isBulkBatch?: boolean;
   canDownload: boolean;
   isDraft: boolean;
 };

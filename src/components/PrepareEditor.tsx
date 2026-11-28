@@ -109,6 +109,10 @@ export default function PrepareEditor({
   const canvasRef = useRef<HTMLDivElement>(null);
   const isBulkBatch = Boolean(envelope.bulkBatchId);
   const bulkTotal = Math.max(bulkBatchCount, isBulkBatch ? 1 : 0);
+  const correctionMode = ["sent", "viewed", "scheduled", "completed"].includes(envelope.status);
+  const documentSrc = `/api/admin/envelopes/${envelope.id}/document?source=original&prepare=1&v=${encodeURIComponent(
+    envelope.originalSha256 || envelope.updatedAt || String(Date.now())
+  )}`;
   const [page, setPage] = useState(1);
   const [recipients, setRecipients] = useState<RecipientRecord[]>(() =>
     [...envelope.recipients].sort((a, b) => a.order - b.order)
@@ -577,6 +581,10 @@ export default function PrepareEditor({
   }
 
   function goNext() {
+    if (correctionMode) {
+      void save(true);
+      return;
+    }
     setSendPanelOpen(true);
     window.setTimeout(() => {
       document.getElementById("prepare-send-panel")?.scrollIntoView({ behavior: "smooth", block: "start" });
@@ -632,7 +640,15 @@ export default function PrepareEditor({
     setFields(nextFields);
     setBusy(true);
     setSaveNotice("");
-    setMessage(send ? (schedule ? "Scheduling..." : "Sending...") : "Saving draft...");
+    setMessage(
+      correctionMode
+        ? "Applying correction..."
+        : send
+          ? schedule
+            ? "Scheduling..."
+            : "Sending..."
+          : "Saving draft..."
+    );
     try {
       const response = await fetch(`/api/admin/envelopes/${envelope.id}/prepare`, {
         method: "POST",
@@ -640,7 +656,7 @@ export default function PrepareEditor({
         body: JSON.stringify({
           fields: nextFields,
           pageCount: pageSizes.length,
-          draftOnly: !send,
+          draftOnly: correctionMode ? false : !send,
           workflowType: (signingOrderActive ? "sequential" : "parallel") as WorkflowType,
           recipients: recipients.map((recipient) => ({
             id: recipient.id,
@@ -650,7 +666,11 @@ export default function PrepareEditor({
           })),
         }),
       });
-      const result = (await response.json()) as { error?: string; syncedBulkCount?: number };
+      const result = (await response.json()) as {
+        error?: string;
+        syncedBulkCount?: number;
+        resignNotified?: number;
+      };
       if (!response.ok) {
         setMessage(result.error || "Could not save fields.");
         return;
@@ -659,6 +679,25 @@ export default function PrepareEditor({
         typeof result.syncedBulkCount === "number" && result.syncedBulkCount > 0
           ? result.syncedBulkCount + 1
           : 0;
+      const resignNotified = Number(result.resignNotified) || 0;
+      if (correctionMode) {
+        setMessage("");
+        const parts = [
+          bulkSynced > 0
+            ? `Correction applied to ${bulkSynced} contracts.`
+            : "Correction applied.",
+          "Unsigned recipients keep the same link (no new email).",
+        ];
+        if (resignNotified > 0) {
+          parts.push(
+            `${resignNotified} previously signed recipient${resignNotified === 1 ? " was" : "s were"} asked to sign again.`
+          );
+        }
+        sessionStorage.setItem("esign_notice", parts.join(" "));
+        router.push("/agreements?view=sent");
+        router.refresh();
+        return;
+      }
       if (send) {
         setMessage(schedule ? "Scheduling..." : "Sending...");
         const sendResponse = await fetch(`/api/admin/envelopes/${envelope.id}/send`, {
@@ -861,22 +900,28 @@ export default function PrepareEditor({
         <header className="sticky top-0 z-20 flex min-h-[56px] flex-wrap items-center justify-between gap-2 border-b border-[#e2e8f0] bg-white px-3 py-2 shadow-sm sm:h-[66px] sm:flex-nowrap sm:px-6 sm:py-0">
           <div className="min-w-0">
             <p className="text-[10px] font-black tracking-wide text-[#4c00ff] sm:text-xs">
-              STEP 2 OF 3 · PREPARE FIELDS
+              {correctionMode ? "CORRECTION · UPDATE FIELDS" : "STEP 2 OF 3 · PREPARE FIELDS"}
             </p>
             <h1 className="max-w-[70vw] truncate text-base font-extrabold sm:max-w-[520px] sm:text-lg">{envelope.title}</h1>
             <p className="mt-0.5 hidden text-[10px] font-semibold text-[#74697c] sm:block">
-              Recipients → Prepare → Send
+              {correctionMode
+                ? isBulkBatch
+                  ? "Same signing links kept · changes apply to the whole bulk batch"
+                  : "Same signing link kept · no new email"
+                : "Recipients → Prepare → Send"}
             </p>
           </div>
           <div className="flex shrink-0 flex-wrap items-center gap-2">
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => void save(false)}
-              className="min-h-10 rounded-xl border border-[#e2e8f0] px-3 py-2 text-[11px] font-extrabold sm:px-4 sm:text-xs"
-            >
-              Save draft
-            </button>
+            {!correctionMode ? (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void save(false)}
+                className="min-h-10 rounded-xl border border-[#e2e8f0] px-3 py-2 text-[11px] font-extrabold sm:px-4 sm:text-xs"
+              >
+                Save draft
+              </button>
+            ) : null}
             <div className="inline-flex overflow-hidden rounded-xl border border-[#e2e8f0]">
               <button
                 type="button"
@@ -892,11 +937,19 @@ export default function PrepareEditor({
                 onClick={goNext}
                 className="min-h-10 bg-[#4c00ff] px-3 py-2 text-[11px] font-extrabold text-white hover:bg-[#3d00cf] sm:px-5 sm:text-xs"
               >
-                Next
+                {correctionMode ? "Apply correction" : "Next"}
               </button>
             </div>
           </div>
         </header>
+        {correctionMode ? (
+          <div className="border-b border-[#d9ccff] bg-[#faf8ff] px-4 py-2.5 text-center text-[12px] font-semibold text-[#4c00ff]">
+            Showing current file: {envelope.originalFileName || "document.pdf"}. Confirm it is the replaced PDF,
+            adjust fields if needed, then Apply correction.
+            {isBulkBatch ? ` Updates all ${bulkTotal || ""} contracts in this bulk send.` : ""} Unsigned links stay
+            the same; anyone who already signed gets a re-sign email.
+          </div>
+        ) : null}
 
         {saveNotice && (
           <div className="border-b border-emerald-200 bg-emerald-50 px-4 py-2.5 text-center text-[13px] font-semibold text-emerald-800">
@@ -1061,7 +1114,7 @@ export default function PrepareEditor({
             }`}
           >
             <PdfPageCanvas
-              src={`/api/admin/envelopes/${envelope.id}/document`}
+              src={documentSrc}
               pageNumber={page}
               className="pointer-events-none select-none"
             />

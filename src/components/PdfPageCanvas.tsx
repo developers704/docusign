@@ -9,6 +9,17 @@ let pdfjsPromise: Promise<PdfJsModule> | null = null;
 /** Owned copies only — never hand the cached buffer to pdf.js (worker detaches it). */
 const pdfDataCache = new Map<string, Uint8Array>();
 
+/** Drop cached PDF bytes (e.g. after an in-place document replace). */
+export function invalidatePdfCache(srcPrefix?: string) {
+  if (!srcPrefix) {
+    pdfDataCache.clear();
+    return;
+  }
+  for (const key of [...pdfDataCache.keys()]) {
+    if (key === srcPrefix || key.startsWith(srcPrefix)) pdfDataCache.delete(key);
+  }
+}
+
 function loadPdfJs() {
   if (!pdfjsPromise) {
     pdfjsPromise = import("pdfjs-dist").then((pdfjs) => {

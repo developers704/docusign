@@ -1,9 +1,11 @@
 "use client";
 
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import { useEffect, useMemo, useState } from "react";
 import AgreementRowMenu from "@/components/AgreementRowMenu";
 import { Icon } from "@/components/Icons";
+import { isEnvelopeCorrectable } from "@/lib/bulkBatch";
 import type { EnvelopeRecord } from "@/lib/types";
 
 type DateRange = "7d" | "30d" | "6m" | "1y" | "all";
@@ -54,6 +56,9 @@ export default function AgreementsWorkspace({
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [statusFilter, setStatusFilter] = useState("");
   const [notice, setNotice] = useState("");
+  const [correctBusyId, setCorrectBusyId] = useState<string | null>(null);
+  const [bulkPickerOpen, setBulkPickerOpen] = useState(false);
+  const router = useRouter();
 
   useEffect(() => {
     const message = sessionStorage.getItem("esign_notice");
@@ -63,6 +68,40 @@ export default function AgreementsWorkspace({
     const timer = window.setTimeout(() => setNotice(""), 8000);
     return () => window.clearTimeout(timer);
   }, []);
+
+  async function startCorrection(envelope: EnvelopeRecord, asBulk: boolean) {
+    if (
+      !window.confirm(
+        asBulk
+          ? "Correct this bulk send? You will see the shared document, can replace it, place fields once, then apply to everyone. Unsigned people keep the same link. Anyone who already signed gets a notice to sign again. Continue?"
+          : "Correct this envelope? Replace the document and adjust fields. Unsigned people keep the same link. Anyone who already signed gets a notice to sign again. Continue?"
+      )
+    ) {
+      return;
+    }
+    setCorrectBusyId(envelope.id);
+    setBulkPickerOpen(false);
+    try {
+      const response = await fetch(`/api/admin/envelopes/${envelope.id}/correct`, { method: "POST" });
+      const result = (await response.json()) as { error?: string; envelopeId?: string; bulkTotal?: number };
+      if (!response.ok) {
+        setNotice(result.error || "Could not start correction.");
+        return;
+      }
+      sessionStorage.setItem(
+        "esign_notice",
+        asBulk || (result.bulkTotal && result.bulkTotal > 1)
+          ? `Bulk correction (${result.bulkTotal || "batch"} contracts). Replace the document if needed — Prepare must show the new file — then Apply correction.`
+          : "Correction started. Replace the document if needed, adjust fields, then Apply correction."
+      );
+      router.push(`/documents/new?draft=${result.envelopeId || envelope.id}`);
+      router.refresh();
+    } catch {
+      setNotice("Connection error.");
+    } finally {
+      setCorrectBusyId(null);
+    }
+  }
 
   const senders = useMemo(() => {
     return [...new Set(envelopes.map((item) => item.createdBy).filter(Boolean))].sort();
@@ -87,6 +126,25 @@ export default function AgreementsWorkspace({
     });
   }, [dateRange, envelopes, query, sender, statusFilter]);
 
+  /** One row per bulkBatchId (representative envelope) for the top Correct bulk send control. */
+  const correctableBulkBatches = useMemo(() => {
+    const byBatch = new Map<string, { envelope: EnvelopeRecord; count: number; title: string }>();
+    for (const envelope of filtered) {
+      if (!envelope.bulkBatchId || !isEnvelopeCorrectable(envelope)) continue;
+      const existing = byBatch.get(envelope.bulkBatchId);
+      if (existing) {
+        existing.count += 1;
+        continue;
+      }
+      byBatch.set(envelope.bulkBatchId, {
+        envelope,
+        count: 1,
+        title: envelope.bulkBaseTitle || envelope.title.replace(/\s+—\s+.*$/, "") || envelope.title,
+      });
+    }
+    return [...byBatch.values()].sort((a, b) => b.envelope.updatedAt.localeCompare(a.envelope.updatedAt));
+  }, [filtered]);
+
   const dateLabel = DATE_OPTIONS.find((item) => item.value === dateRange)?.label || "Last 6 months";
   const hasFilters = Boolean(query || sender || statusFilter || dateRange !== "6m");
 
@@ -96,6 +154,18 @@ export default function AgreementsWorkspace({
     setSender("");
     setStatusFilter("");
     setShowAdvanced(false);
+  }
+
+  function onCorrectBulkSendClick() {
+    if (!correctableBulkBatches.length) {
+      setNotice("No bulk sends available to correct in this list.");
+      return;
+    }
+    if (correctableBulkBatches.length === 1) {
+      void startCorrection(correctableBulkBatches[0].envelope, true);
+      return;
+    }
+    setBulkPickerOpen((open) => !open);
   }
 
   return (
@@ -159,6 +229,43 @@ export default function AgreementsWorkspace({
                 ))}
               </select>
             </label>
+            {canCreate ? (
+              <div className="relative">
+                <button
+                  type="button"
+                  disabled={Boolean(correctBusyId) || correctableBulkBatches.length === 0}
+                  onClick={onCorrectBulkSendClick}
+                  className="inline-flex h-9 items-center rounded-[2px] border border-[#4c00ff] bg-white px-3 text-[13px] font-semibold text-[#4c00ff] hover:bg-[#faf8ff] disabled:cursor-not-allowed disabled:opacity-40"
+                  title={
+                    correctableBulkBatches.length
+                      ? "Correct a bulk send from one place"
+                      : "No bulk sends to correct in this view"
+                  }
+                >
+                  {correctBusyId ? "Opening…" : "Correct bulk send"}
+                </button>
+                {bulkPickerOpen && correctableBulkBatches.length > 1 ? (
+                  <div className="absolute left-0 top-full z-30 mt-1 w-[min(100vw-2rem,320px)] overflow-hidden rounded-[2px] border border-[#d8d8d8] bg-white py-1 shadow-[0_8px_24px_rgba(0,0,0,.16)]">
+                    <p className="border-b border-[#eee] px-3 py-2 text-[11px] font-semibold uppercase tracking-wide text-[#888]">
+                      Choose bulk send
+                    </p>
+                    {correctableBulkBatches.map((batch) => (
+                      <button
+                        key={batch.envelope.bulkBatchId || batch.envelope.id}
+                        type="button"
+                        className="flex w-full flex-col items-start gap-0.5 px-3 py-2.5 text-left hover:bg-[#f5f3ff]"
+                        onClick={() => void startCorrection(batch.envelope, true)}
+                      >
+                        <span className="text-[13px] font-semibold text-[#212121]">{batch.title}</span>
+                        <span className="text-[11px] text-[#666]">
+                          {batch.count} contracts · {batch.envelope.originalFileName || "Document"}
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                ) : null}
+              </div>
+            ) : null}
             <button
               type="button"
               onClick={() => setShowAdvanced((value) => !value)}
@@ -271,6 +378,16 @@ export default function AgreementsWorkspace({
                         Download
                       </a>
                     ) : null}
+                    {canCreate && !envelope.bulkBatchId && isEnvelopeCorrectable(envelope) ? (
+                      <button
+                        type="button"
+                        disabled={correctBusyId === envelope.id}
+                        onClick={() => void startCorrection(envelope, false)}
+                        className="rounded-[2px] border border-[#4c00ff] bg-white px-3 py-2 text-[12px] font-semibold text-[#4c00ff] disabled:opacity-50"
+                      >
+                        {correctBusyId === envelope.id ? "Opening…" : "Correct"}
+                      </button>
+                    ) : null}
                     <AgreementRowMenu envelope={envelope} canDelete={canDelete} canCreate={canCreate} />
                   </div>
                 </div>
@@ -362,6 +479,16 @@ export default function AgreementsWorkspace({
                             >
                               Download
                             </a>
+                          ) : null}
+                          {canCreate && !envelope.bulkBatchId && isEnvelopeCorrectable(envelope) ? (
+                            <button
+                              type="button"
+                              disabled={correctBusyId === envelope.id}
+                              onClick={() => void startCorrection(envelope, false)}
+                              className="rounded-[2px] border border-[#4c00ff] bg-white px-3 py-1.5 text-[12px] font-semibold text-[#4c00ff] hover:bg-[#faf8ff] disabled:opacity-50"
+                            >
+                              {correctBusyId === envelope.id ? "Opening…" : "Correct"}
+                            </button>
                           ) : null}
                           <AgreementRowMenu envelope={envelope} canDelete={canDelete} canCreate={canCreate} />
                         </div>

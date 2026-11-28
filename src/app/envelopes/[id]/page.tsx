@@ -23,11 +23,8 @@ export default async function EnvelopePage({ params }: { params: Promise<{ id: s
   const canRemind = canOperate && Boolean(currentRecipient) && ["sent", "viewed"].includes(envelope.status);
   const canVoid = canOperate && !["completed", "voided"].includes(envelope.status);
   const canDelete = canDeleteAgreements(session);
-  const someoneSigned = envelope.recipients.some((recipient) =>
-    ["signed", "completed", "approved", "acknowledged"].includes(recipient.status)
-  );
   const canCorrect =
-    canOperate && ["sent", "viewed", "scheduled"].includes(envelope.status) && !someoneSigned;
+    canOperate && ["sent", "viewed", "scheduled", "completed"].includes(envelope.status);
   const documentSrc = `/api/admin/envelopes/${envelope.id}/document`;
 
   return (
@@ -76,6 +73,7 @@ export default async function EnvelopePage({ params }: { params: Promise<{ id: s
             canVoid={canVoid}
             canDelete={canDelete}
             canCorrect={canCorrect}
+            isBulkBatch={Boolean(envelope.bulkBatchId)}
             status={envelope.status}
             scheduledSendAt={envelope.scheduledSendAt || null}
             scheduledTimezone={envelope.scheduledTimezone || null}

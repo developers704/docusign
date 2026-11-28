@@ -55,6 +55,7 @@ export default async function DashboardPage() {
       waitingCount: progress.waitingCount,
       recipients: progress.recipients,
       canCorrect: progress.canCorrect,
+      isBulkBatch: Boolean(envelope.bulkBatchId),
       canDownload: envelope.status === "completed" && Boolean(envelope.signedPdfPath),
       isDraft: envelope.status === "draft",
     };

@@ -1,8 +1,8 @@
-import crypto from "node:crypto";
-import { mkdir, unlink, writeFile } from "node:fs/promises";
+import { unlink } from "node:fs/promises";
 import path from "node:path";
 import { NextResponse } from "next/server";
 import { canAccessOffice, canCreateEnvelopes, requireAdminApi } from "@/lib/auth";
+import { syncBulkDraftDocument, writeEnvelopeOriginalPdf } from "@/lib/bulkBatchIo";
 import { convertUploadToPdf, detectSupportedUpload } from "@/lib/documentImport";
 import { addAuditEvent, readEnvelopes, writeEnvelopes } from "@/lib/store";
 
@@ -67,33 +67,39 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
       title: envelope.title,
     });
     const fileBytes = Buffer.from(converted.pdfBytes);
-    const originalDirectory = path.join(process.cwd(), "storage", "offices", envelope.officeId, "original");
-    await mkdir(originalDirectory, { recursive: true });
-    const fileName = `${envelope.id}.pdf`;
-    const relativePath = `storage/offices/${envelope.officeId}/original/${fileName}`;
-    await writeFile(path.join(originalDirectory, fileName), fileBytes);
+    const previousOriginal = envelope.originalPdfPath;
+    const previousWorking = envelope.workingPdfPath;
+    const previousSigned = envelope.signedPdfPath;
 
-    // Drop previous working/signed copies — new source document.
-    await removeStoredFile(envelope.workingPdfPath);
-    await removeStoredFile(envelope.signedPdfPath);
-    if (envelope.originalPdfPath && envelope.originalPdfPath !== relativePath) {
-      await removeStoredFile(envelope.originalPdfPath);
-    }
-
-    envelope.originalFileName = pdfFile.name;
-    envelope.originalPdfPath = relativePath;
-    envelope.workingPdfPath = null;
-    envelope.signedPdfPath = null;
-    envelope.originalSha256 = crypto.createHash("sha256").update(fileBytes).digest("hex");
-    envelope.signedSha256 = null;
-    envelope.certificateId = null;
-    // Old field coordinates are for the previous PDF — clear so Prepare starts clean.
+    await writeEnvelopeOriginalPdf(envelope, fileBytes, pdfFile.name);
     envelope.fields = [];
     envelope.pageAssignments = [];
     envelope.preparedAt = null;
     envelope.updatedAt = new Date().toISOString();
 
+    let bulkDocumentSynced = 0;
+    if (envelope.bulkBatchId) {
+      bulkDocumentSynced = await syncBulkDraftDocument({
+        envelopes,
+        source: envelope,
+        pdfBytes: fileBytes,
+        originalFileName: pdfFile.name,
+      });
+      for (const sibling of envelopes) {
+        if (sibling.id === envelope.id || sibling.bulkBatchId !== envelope.bulkBatchId) continue;
+        sibling.fields = [];
+        sibling.pageAssignments = [];
+        sibling.preparedAt = null;
+      }
+    }
+
     await writeEnvelopes(envelopes);
+    await removeStoredFile(previousWorking);
+    await removeStoredFile(previousSigned);
+    if (previousOriginal && previousOriginal !== envelope.originalPdfPath) {
+      await removeStoredFile(previousOriginal);
+    }
+
     await addAuditEvent({
       officeId: envelope.officeId,
       envelopeId: envelope.id,
@@ -102,14 +108,21 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
       message: `${session.name} replaced draft document`,
       ipAddress: null,
       userAgent: request.headers.get("user-agent"),
-      metadata: { action: "replace-document", fileName: pdfFile.name },
+      metadata: {
+        action: "replace-document",
+        fileName: pdfFile.name,
+        bulkDocumentSynced,
+      },
     });
 
+    const bust = encodeURIComponent(envelope.originalSha256 || String(Date.now()));
     return NextResponse.json({
       success: true,
       envelopeId: envelope.id,
       originalFileName: envelope.originalFileName,
-      documentSrc: `/api/admin/envelopes/${envelope.id}/document?t=${Date.now()}`,
+      originalSha256: envelope.originalSha256,
+      bulkDocumentSynced,
+      documentSrc: `/api/admin/envelopes/${envelope.id}/document?source=original&v=${bust}`,
     });
   } catch (error) {
     console.error("[replace-document]", id, error);

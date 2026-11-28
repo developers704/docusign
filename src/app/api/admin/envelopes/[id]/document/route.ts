@@ -13,7 +13,7 @@ function pdfFileName(envelope: { originalFileName?: string | null; id: string; t
   return base.toLowerCase().endsWith(".pdf") ? base : `${base}.pdf`;
 }
 
-export async function GET(_request: Request, { params }: { params: Promise<{ id: string }> }) {
+export async function GET(request: Request, { params }: { params: Promise<{ id: string }> }) {
   const session = await requireAdminApi();
   if (!session) {
     return new NextResponse("Unauthorized", { status: 401, headers: { "Content-Type": "text/plain; charset=utf-8" } });
@@ -25,7 +25,17 @@ export async function GET(_request: Request, { params }: { params: Promise<{ id:
     return new NextResponse("Not found", { status: 404, headers: { "Content-Type": "text/plain; charset=utf-8" } });
   }
 
-  const storedPath = envelope.signedPdfPath || envelope.workingPdfPath || envelope.originalPdfPath;
+  const url = new URL(request.url);
+  // Prepare / correction must show the replaced source PDF, never a stale signed/working copy.
+  const preferOriginal =
+    url.searchParams.get("source") === "original" ||
+    url.searchParams.get("prepare") === "1" ||
+    url.searchParams.has("v");
+
+  const storedPath = preferOriginal
+    ? envelope.originalPdfPath || envelope.workingPdfPath || envelope.signedPdfPath
+    : envelope.signedPdfPath || envelope.workingPdfPath || envelope.originalPdfPath;
+
   if (!storedPath) {
     return new NextResponse("Document file missing.", { status: 404, headers: { "Content-Type": "text/plain; charset=utf-8" } });
   }

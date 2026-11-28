@@ -205,6 +205,34 @@ export async function sendSignatureRequestEmail(
   return sendMail({ to: recipient.email, subject, text, html, officeId: envelope.officeId });
 }
 
+/** After an in-place correction: only previously signed recipients are asked to sign again. */
+export async function sendDocumentCorrectedEmail(
+  envelope: EnvelopeRecord,
+  recipient: RecipientRecord,
+  rawToken: string
+) {
+  const signingUrl = buildAppUrl(`/sign/${encodeURIComponent(rawToken)}`);
+  const subject = `Document updated — please sign again: ${envelope.title}`;
+  const senderLabel = senderDisplayName(envelope.createdBy, envelope.officeName);
+  const headline = `${senderLabel} corrected the document. Please review and sign again.`;
+  const text = `${headline}\n\nDocument: ${envelope.title}\n\nYour previous signature no longer applies to this version.\n\nReview & sign: ${signingUrl}`;
+  const html = emailShell(
+    envelope.officeName,
+    `${ctaHero({
+      iconSvg: ICON_DOC_PEN,
+      headline,
+      buttonLabel: "REVIEW & SIGN AGAIN",
+      buttonHref: signingUrl,
+    })}${detailCard({
+      senderName: senderLabel,
+      senderEmail: envelope.createdBy?.includes("@") ? envelope.createdBy : undefined,
+      bodyHtml: `<p style="margin:0 0 10px">${escapeHtml(recipient.name)},</p><p style="margin:0 0 10px">The document <strong>${escapeHtml(envelope.title)}</strong> was corrected after you signed. Please open the link and sign the updated version.</p><p style="margin:0">Thank You,<br>${escapeHtml(senderLabel)}</p>`,
+    })}`,
+    `<p style="margin:0;font-size:12px;line-height:1.55;color:${MUTED}">Envelope ID <strong style="color:${TEXT}">${escapeHtml(envelope.envelopeNumber)}</strong></p>`
+  );
+  return sendMail({ to: recipient.email, subject, text, html, officeId: envelope.officeId });
+}
+
 /** Notify later-step signers that they are included and will get a signing link when it is their turn. */
 export async function sendSignerQueuedEmail(envelope: EnvelopeRecord, recipient: RecipientRecord) {
   const subject = `${envelope.officeName}: you are a signer on ${envelope.title}`;

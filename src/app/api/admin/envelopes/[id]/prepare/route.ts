@@ -1,8 +1,15 @@
 import crypto from "node:crypto";
 import { NextResponse } from "next/server";
 import { canAccessOffice, canCreateEnvelopes, requireAdminApi } from "@/lib/auth";
+import {
+  canReceiveBulkCorrection,
+  isEnvelopeCorrectable,
+  resetSignedRecipientsForResign,
+} from "@/lib/bulkBatch";
+import { sendDocumentCorrectedEmail } from "@/lib/email";
 import { addAuditEvent, readEnvelopes, writeEnvelopes } from "@/lib/store";
 import { roleForSigningStep } from "@/lib/recipientFormUtils";
+import { issueRecipientSigningToken } from "@/lib/services/envelopeWorkflowService";
 import type { DocumentField, EnvelopeRecord } from "@/lib/types";
 
 const allowed = new Set([
@@ -76,7 +83,13 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
   const envelopes = await readEnvelopes();
   const envelope = envelopes.find((item) => item.id === id);
   if (!envelope || !canAccessOffice(session, envelope.officeId)) return NextResponse.json({ error: "Envelope not found." }, { status: 404 });
-  if (envelope.status !== "draft") return NextResponse.json({ error: "Only draft envelopes can be prepared." }, { status: 409 });
+  if (envelope.status !== "draft" && !isEnvelopeCorrectable(envelope)) {
+    return NextResponse.json(
+      { error: "Only draft or in-progress envelopes can be prepared." },
+      { status: 409 }
+    );
+  }
+  const correctionMode = envelope.status !== "draft";
   const body = (await request.json()) as {
     fields?: DocumentField[];
     pageAssignments?: unknown;
@@ -151,7 +164,7 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
   envelope.preparedAt = new Date().toISOString();
   envelope.updatedAt = envelope.preparedAt;
 
-  // Bulk send: same field layout for every CSV recipient (each draft has one signer).
+  // Bulk send: same field layout for every CSV recipient (draft or in-place correction).
   // Name/Email auto-fill from that recipient's name/email at sign time — do not copy typed values.
   let syncedBulkCount = 0;
   if (envelope.bulkBatchId) {
@@ -160,7 +173,7 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
       (item) =>
         item.id !== envelope.id &&
         item.bulkBatchId === envelope.bulkBatchId &&
-        item.status === "draft" &&
+        canReceiveBulkCorrection(item) &&
         item.recipients.some((recipient) => !["receives_copy", "view_only"].includes(recipient.recipientType || "signer"))
     );
     for (const sibling of siblings) {
@@ -193,16 +206,54 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
     }
   }
 
+  // In-place correction: only people who already signed are asked to sign again.
+  let resignNotified = 0;
+  if (correctionMode && !draftOnly) {
+    const targets = [
+      envelope,
+      ...(envelope.bulkBatchId
+        ? envelopes.filter(
+            (item) =>
+              item.id !== envelope.id &&
+              item.bulkBatchId === envelope.bulkBatchId &&
+              canReceiveBulkCorrection(item)
+          )
+        : []),
+    ];
+    for (const target of targets) {
+      const needResign = resetSignedRecipientsForResign(target);
+      for (const recipient of needResign) {
+        const rawToken = issueRecipientSigningToken(recipient);
+        const mail = await sendDocumentCorrectedEmail(target, recipient, rawToken);
+        if (mail.sent) resignNotified += 1;
+        await addAuditEvent({
+          officeId: target.officeId,
+          envelopeId: target.id,
+          recipientId: recipient.id,
+          type: mail.sent ? "email_sent" : "email_failed",
+          message: mail.sent
+            ? `Correction notice sent to ${recipient.email} (please sign again)`
+            : `Correction notice to ${recipient.email} failed: ${mail.reason}`,
+          ipAddress: null,
+          userAgent: request.headers.get("user-agent"),
+          metadata: { action: "document_corrected_resign" },
+        });
+      }
+    }
+  }
+
   await writeEnvelopes(envelopes);
   await addAuditEvent({
     officeId: envelope.officeId,
     envelopeId: envelope.id,
     recipientId: null,
     type: "envelope_created",
-    message: `${session.name} prepared ${fields.length} signing fields`,
+    message: correctionMode
+      ? `${session.name} applied correction (${fields.length} fields${resignNotified ? `, ${resignNotified} re-sign notices` : ""})`
+      : `${session.name} prepared ${fields.length} signing fields`,
     ipAddress: null,
     userAgent: request.headers.get("user-agent"),
-    metadata: { fields: fields.length, syncedBulkCount },
+    metadata: { fields: fields.length, syncedBulkCount, resignNotified, correctionMode },
   });
-  return NextResponse.json({ success: true, syncedBulkCount });
+  return NextResponse.json({ success: true, syncedBulkCount, resignNotified });
 }

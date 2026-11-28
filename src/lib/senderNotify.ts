@@ -28,7 +28,7 @@ export async function resolveSenderNotifyEmails(envelope: EnvelopeRecord): Promi
   const createdByEmail = extractEmail(envelope.createdBy);
   if (createdByEmail) emails.add(createdByEmail);
 
-  // Fallback: SMTP From / User from Settings (jo email setup kiya hai)
+  // Fallback: SMTP From / User from Settings (the mailbox configured there)
   if (!emails.size) {
     const smtp = await resolveSmtpConfig();
     const fromEmail = extractEmail(smtp?.from) || extractEmail(smtp?.user);

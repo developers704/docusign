@@ -1,0 +1,18 @@
+---
+description: All product UI, errors, comments, and commits must be English — never Roman Urdu or Urdu in the codebase.
+alwaysApply: true
+---
+
+# English only in the project
+
+The user may explain tasks in Urdu or Roman Urdu in chat. That is fine.
+
+**Never** put Urdu, Roman Urdu, or mixed Urdu-English slang into:
+
+- UI labels, buttons, banners, placeholders
+- `sessionStorage` / toast / confirm messages
+- API error strings
+- Code comments
+- Commit messages
+
+Use clear **English** for every user-facing and developer-facing string in the repo.

@@ -43,7 +43,9 @@ export default function HomeActivityRow({ item, canCreate }: { item: HomeActivit
   async function correct() {
     if (
       !window.confirm(
-        "Correct this envelope? You can fix emails, names, and fields, then send again. Old signing links stop working."
+        item.isBulkBatch
+          ? "Correct this bulk send? Replace the document once for everyone. Unsigned people keep the same link (no email). Anyone who already signed gets a notice to sign again. Continue?"
+          : "Correct this envelope? Replace the document and adjust fields. Unsigned people keep the same link. Anyone who already signed gets a notice to sign again. Continue?"
       )
     ) {
       return;
@@ -52,7 +54,11 @@ export default function HomeActivityRow({ item, canCreate }: { item: HomeActivit
     setMessage("");
     try {
       const response = await fetch(`/api/admin/envelopes/${item.id}/correct`, { method: "POST" });
-      const result = (await response.json()) as { error?: string; envelopeId?: string };
+      const result = (await response.json()) as {
+        error?: string;
+        envelopeId?: string;
+        bulkTotal?: number;
+      };
       if (!response.ok) {
         setMessage(result.error || "Could not correct.");
         return;
@@ -60,9 +66,10 @@ export default function HomeActivityRow({ item, canCreate }: { item: HomeActivit
       const envelopeId = result.envelopeId || item.id;
       sessionStorage.setItem(
         "esign_notice",
-        "Correction started. Fix recipient emails or names if needed, then continue to Prepare and send again."
+        result.bulkTotal && result.bulkTotal > 1
+          ? `Bulk correction (${result.bulkTotal} contracts). Replace the document once — it applies to everyone. Same signing links; no resend.`
+          : "Correction started. Replace the document if needed, adjust fields, then Apply correction. Same signing link; no resend."
       );
-      // Recipients first (emails/names), then Prepare for fields — same as new-envelope flow.
       router.push(`/documents/new?draft=${envelopeId}`);
       router.refresh();
     } catch {
@@ -185,7 +192,7 @@ export default function HomeActivityRow({ item, canCreate }: { item: HomeActivit
             >
               {busy === "remind" ? "Sending…" : "Resend"}
             </button>
-            {item.canCorrect ? (
+            {item.canCorrect && !item.isBulkBatch ? (
               <button
                 type="button"
                 disabled={busy !== null}

@@ -1,11 +1,15 @@
 "use client";
 
 import { use, useEffect, useState } from "react";
+import { useSearchParams } from "next/navigation";
 import type { EnvelopeRecord } from "@/lib/types";
 import PrepareEditor from "@/components/PrepareEditor";
+import { invalidatePdfCache } from "@/components/PdfPageCanvas";
 
 export default function PrepareEnvelopePage({ params }: { params: Promise<{ id: string }> }) {
   const { id } = use(params);
+  const searchParams = useSearchParams();
+  const cacheBust = searchParams.get("v") || "";
   const [envelope, setEnvelope] = useState<EnvelopeRecord | null>(null);
   const [pageSizes, setPageSizes] = useState<Array<{ width: number; height: number }>>([]);
   const [bulkBatchCount, setBulkBatchCount] = useState(0);
@@ -13,11 +17,13 @@ export default function PrepareEnvelopePage({ params }: { params: Promise<{ id: 
 
   useEffect(() => {
     let cancelled = false;
+    invalidatePdfCache(`/api/admin/envelopes/${id}/document`);
     (async () => {
       try {
-        const response = await fetch(`/api/admin/envelopes/${encodeURIComponent(id)}/prepare-bootstrap`, {
-          cache: "no-store",
-        });
+        const response = await fetch(
+          `/api/admin/envelopes/${encodeURIComponent(id)}/prepare-bootstrap?t=${encodeURIComponent(cacheBust || String(Date.now()))}`,
+          { cache: "no-store" }
+        );
         const result = (await response.json()) as {
           error?: string;
           envelope?: EnvelopeRecord;
@@ -40,7 +46,7 @@ export default function PrepareEnvelopePage({ params }: { params: Promise<{ id: 
     return () => {
       cancelled = true;
     };
-  }, [id]);
+  }, [id, cacheBust]);
 
   if (error) {
     return (
@@ -58,5 +64,12 @@ export default function PrepareEnvelopePage({ params }: { params: Promise<{ id: 
     );
   }
 
-  return <PrepareEditor envelope={envelope} pageSizes={pageSizes} bulkBatchCount={bulkBatchCount} />;
+  return (
+    <PrepareEditor
+      key={`${envelope.id}-${envelope.originalSha256 || cacheBust || envelope.updatedAt}`}
+      envelope={envelope}
+      pageSizes={pageSizes}
+      bulkBatchCount={bulkBatchCount}
+    />
+  );
 }

@@ -10,6 +10,7 @@ import TemplateDocumentCard from "@/components/templates/TemplateDocumentCard";
 import { UPLOAD_ACCEPT, UPLOAD_HELP_TEXT } from "@/lib/documentImport";
 import { REMINDER_FREQUENCY_OPTIONS } from "@/lib/categoryConstants";
 import CategoryPicker from "@/components/CategoryPicker";
+import { invalidatePdfCache } from "@/components/PdfPageCanvas";
 import ScheduleDateTimeFields, { useDetectedTimeZone } from "@/components/ScheduleDateTimeFields";
 import { toDateTimeLocalValue, wallTimeInZoneToUtcIso } from "@/lib/timezone";
 import {
@@ -50,6 +51,7 @@ export default function NewEnvelopeForm({
 }) {
   const router = useRouter();
   const editMode = Boolean(editEnvelope);
+  const isBulkEdit = Boolean(editEnvelope?.bulkBatchId);
   const fileRef = useRef<HTMLInputElement>(null);
   const replaceFileRef = useRef<HTMLInputElement>(null);
   const [openSection, setOpenSection] = useState<Section>(
@@ -57,7 +59,9 @@ export default function NewEnvelopeForm({
   );
   const [editFileName, setEditFileName] = useState(editEnvelope?.originalFileName || "document.pdf");
   const [editDocumentSrc, setEditDocumentSrc] = useState(
-    editEnvelope ? `/api/admin/envelopes/${editEnvelope.id}/document` : null
+    editEnvelope
+      ? `/api/admin/envelopes/${editEnvelope.id}/document?source=original&v=${encodeURIComponent(editEnvelope.originalSha256 || editEnvelope.updatedAt)}`
+      : null
   );
   const [replacingDoc, setReplacingDoc] = useState(false);
   const [uploadMenuOpen, setUploadMenuOpen] = useState(false);
@@ -107,7 +111,11 @@ export default function NewEnvelopeForm({
   );
   const [documentText, setDocumentText] = useState(initialTemplate?.content || "");
   const [uploadedFile, setUploadedFile] = useState<File | null>(null);
-  const [title, setTitle] = useState(editEnvelope?.title || initialTemplate?.title || "");
+  const [title, setTitle] = useState(
+    editEnvelope?.bulkBaseTitle || editEnvelope?.title || initialTemplate?.title || ""
+  );
+  /** Edit/correct: keep current PDF unless user uploads/writes/picks a template. */
+  const [replaceDocument, setReplaceDocument] = useState(false);
   const [envelopeMessage, setEnvelopeMessage] = useState(editEnvelope?.message || initialTemplate?.message || "");
   const [emailSubject, setEmailSubject] = useState(
     editEnvelope
@@ -217,6 +225,7 @@ export default function NewEnvelopeForm({
   function validateDocumentStep() {
     if (!officeId) return "Select an office workspace.";
     if (!title.trim()) return "Enter a document title.";
+    if (editMode && !replaceDocument) return null;
     if (documentMode === "template") {
       if (!templateId || !hasTemplateDocuments) return "Selected template has no uploaded documents.";
       return null;
@@ -268,10 +277,18 @@ export default function NewEnvelopeForm({
         return;
       }
       setEditFileName(result.originalFileName || file.name);
-      setEditDocumentSrc(
-        result.documentSrc || `/api/admin/envelopes/${editEnvelope.id}/document?t=${Date.now()}`
+      const nextSrc =
+        result.documentSrc ||
+        `/api/admin/envelopes/${editEnvelope.id}/document?source=original&t=${Date.now()}`;
+      setEditDocumentSrc(nextSrc);
+      invalidatePdfCache(`/api/admin/envelopes/${editEnvelope.id}/document`);
+      setReplaceDocument(false);
+      setUploadedFile(null);
+      setNotice(
+        isBulkEdit
+          ? "Document replaced for this bulk send. Signature fields were cleared — place them again on Next."
+          : "Document replaced. Signature fields were cleared — place them again on Next."
       );
-      setNotice("Document replaced. Signature fields were cleared — place them again on Next.");
       setOpenSection("documents");
     } catch {
       setMessage("Connection error while replacing document.");
@@ -346,19 +363,33 @@ export default function NewEnvelopeForm({
         setOpenSection("documents");
         return;
       }
+      if (replaceDocument) {
+        const documentError = validateDocumentStep();
+        if (documentError) {
+          setMessage(documentError);
+          setOpenSection("documents");
+          return;
+        }
+      }
       setLoading(true);
-      setMessage("Saving...");
+      setMessage(
+        replaceDocument
+          ? isBulkEdit
+            ? "Updating document for all bulk contracts..."
+            : "Updating document..."
+          : "Saving..."
+      );
       try {
-        const response = await fetch(`/api/admin/envelopes/${editEnvelope.id}/draft`, {
-          method: "PATCH",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            title: title.trim(),
-            message: envelopeMessage.trim() || emailSubject.trim(),
-            category,
-            reminderFrequency,
-            workflowType,
-            recipients: preparedRecipients.map((recipient) => ({
+        const formData = new FormData();
+        formData.set("title", title.trim());
+        formData.set("message", envelopeMessage.trim() || emailSubject.trim());
+        formData.set("category", category);
+        formData.set("reminderFrequency", reminderFrequency);
+        formData.set("workflowType", workflowType);
+        formData.set(
+          "recipients",
+          JSON.stringify(
+            preparedRecipients.map((recipient) => ({
               id: recipient.id,
               name: recipient.name,
               email: recipient.email,
@@ -369,15 +400,55 @@ export default function NewEnvelopeForm({
               action: recipient.action,
               recipientType: recipient.recipientType,
               role: recipient.role,
-            })),
-          }),
+            }))
+          )
+        );
+        if (replaceDocument) {
+          formData.set("documentMode", documentMode);
+          formData.set("documentText", documentText);
+          if (templateId) formData.set("templateId", templateId);
+          if (documentMode === "upload" && uploadedFile) formData.set("pdfFile", uploadedFile);
+        }
+        const response = await fetch(`/api/admin/envelopes/${editEnvelope.id}/draft`, {
+          method: "PATCH",
+          body: formData,
         });
-        const result = (await response.json()) as { error?: string; envelopeId?: string };
+        const result = (await response.json()) as {
+          error?: string;
+          envelopeId?: string;
+          documentReplaced?: boolean;
+          bulkDocumentSynced?: number;
+          originalSha256?: string;
+        };
         if (!response.ok || !result.envelopeId) {
-          setMessage(result.error || "Could not save recipients.");
+          setMessage(result.error || "Could not save changes.");
           return;
         }
-        router.push(`/prepare/${result.envelopeId}`);
+        if (replaceDocument && !result.documentReplaced) {
+          setMessage("Document was not replaced. Upload a file, pick a template, or write content, then try again.");
+          setOpenSection("documents");
+          return;
+        }
+        if (result.documentReplaced && result.bulkDocumentSynced) {
+          sessionStorage.setItem(
+            "esign_notice",
+            `Document updated on this contract and ${result.bulkDocumentSynced} other bulk contracts. Confirm the new PDF on Prepare, then apply.`
+          );
+        } else if (result.documentReplaced) {
+          sessionStorage.setItem(
+            "esign_notice",
+            "Document replaced. Confirm the new PDF on Prepare, place fields if needed, then continue."
+          );
+        } else if (isBulkEdit && result.bulkDocumentSynced) {
+          sessionStorage.setItem(
+            "esign_notice",
+            `Shared details synced to ${result.bulkDocumentSynced} other bulk contracts. Continue to Prepare.`
+          );
+        }
+        // Drop any cached PDF bytes for this envelope so Prepare cannot show the old file.
+        invalidatePdfCache(`/api/admin/envelopes/${result.envelopeId}/document`);
+        const bust = encodeURIComponent(result.originalSha256 || String(Date.now()));
+        router.push(`/prepare/${result.envelopeId}?v=${bust}`);
         router.refresh();
       } catch {
         setMessage("Connection error. Please try again.");
@@ -496,9 +567,27 @@ export default function NewEnvelopeForm({
 
       {/* Add / edit documents */}
       <section>
-        <SectionHeader id="documents" title={editMode ? "Document" : "Add documents"} />
+        <SectionHeader id="documents" title={editMode ? "Document & title" : "Add documents"} />
         {openSection === "documents" && (
           <div className="space-y-4 py-4">
+            {editMode && isBulkEdit ? (
+              <div className="rounded border border-[#d9ccff] bg-[#faf8ff] px-4 py-3 text-[13px] text-[#333]">
+                <p className="font-semibold text-[#4c00ff]">Bulk correction</p>
+                <p className="mt-1">
+                  Replace the document once — it updates <strong>every contract in this bulk send</strong>.
+                  Signing links stay the same (no resend). Recipient name/email on this screen only
+                  updates this person.
+                </p>
+              </div>
+            ) : editMode && editEnvelope && editEnvelope.status !== "draft" ? (
+              <div className="rounded border border-[#d9ccff] bg-[#faf8ff] px-4 py-3 text-[13px] text-[#333]">
+                <p className="font-semibold text-[#4c00ff]">In-place correction</p>
+                <p className="mt-1">
+                  Replace the document if needed, then continue to fields. The signing link stays the same —
+                  no new email is sent.
+                </p>
+              </div>
+            ) : null}
             <div>
               <label htmlFor="title" className="mb-1 block text-[13px] text-[#666]">
                 Document title <span className="text-red-600">*</span>
@@ -516,6 +605,11 @@ export default function NewEnvelopeForm({
                 placeholder="Employee Workplace Policies Acknowledgment Contract"
                 className="h-11 w-full rounded-[2px] border border-[#c6c6c6] px-3 text-[15px] outline-none focus:border-[#4c00ff]"
               />
+              {editMode && isBulkEdit ? (
+                <p className="mt-1 text-[11px] text-[#888]">
+                  Base title for the batch (each person still shows as “Title — Name”).
+                </p>
+              ) : null}
             </div>
 
             {editMode && editEnvelope && editDocumentSrc ? (

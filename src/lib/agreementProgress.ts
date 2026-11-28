@@ -1,3 +1,4 @@
+import { isEnvelopeCorrectable } from "@/lib/bulkBatch";
 import type { EnvelopeRecord } from "@/lib/types";
 
 const DONE = new Set(["signed", "completed", "approved", "acknowledged"]);
@@ -33,7 +34,8 @@ export function agreementSigningProgress(envelope: EnvelopeRecord) {
       waitingForName: null as string | null,
       waitingCount: 0,
       recipients: buildRecipientActivity(envelope),
-      canCorrect: false,
+      // Completed contracts can still be corrected in place; signed people get a re-sign email.
+      canCorrect: isEnvelopeCorrectable(envelope),
     };
   }
   if (envelope.status === "draft") {
@@ -77,9 +79,7 @@ export function agreementSigningProgress(envelope: EnvelopeRecord) {
     summaryLabel = stageLabel;
   }
 
-  const canCorrect =
-    ["sent", "viewed", "scheduled"].includes(envelope.status) &&
-    signers.every((recipient) => !DONE.has(recipient.status));
+  const canCorrect = isEnvelopeCorrectable(envelope);
 
   return {
     percent,

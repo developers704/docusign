@@ -55,10 +55,10 @@ test("agreementSigningProgress maps sent, review, waiting, and completed", () =>
     envelope("completed", [recipient({ id: "a", name: "Ali", status: "signed", order: 1 })])
   );
   assert.equal(done.percent, 100);
-  assert.equal(done.canCorrect, false);
+  assert.equal(done.canCorrect, true);
 });
 
-test("agreementSigningProgress lists waiting recipients and blocks correct after sign", () => {
+test("agreementSigningProgress lists waiting recipients and still allows correct after partial sign", () => {
   const multi = agreementSigningProgress(
     envelope("sent", [
       recipient({ id: "a", name: "Ali", status: "signed", order: 1 }),
@@ -69,7 +69,7 @@ test("agreementSigningProgress lists waiting recipients and blocks correct after
   assert.equal(multi.percent, 33);
   assert.equal(multi.summaryLabel, "Waiting for Bob");
   assert.equal(multi.waitingCount, 1);
-  assert.equal(multi.canCorrect, false);
+  assert.equal(multi.canCorrect, true);
   assert.deepEqual(
     multi.recipients.map((item) => item.state),
     ["signed", "waiting", "pending"]

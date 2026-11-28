@@ -3,6 +3,7 @@ import { PDFDocument } from "pdf-lib";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { canAccessOffice, requireAdminApi } from "@/lib/auth";
+import { canReceiveBulkCorrection, isEnvelopeCorrectable } from "@/lib/bulkBatch";
 import { getEnvelopeById, readEnvelopes } from "@/lib/store";
 
 /** Lightweight bootstrap for /prepare/[id] — avoids RSC streaming of the heavy prepare editor. */
@@ -15,8 +16,11 @@ export async function GET(_request: Request, { params }: { params: Promise<{ id:
   if (!envelope || !canAccessOffice(session, envelope.officeId)) {
     return NextResponse.json({ error: "Not found." }, { status: 404 });
   }
-  if (envelope.status !== "draft") {
-    return NextResponse.json({ error: "Only draft envelopes can be prepared." }, { status: 409 });
+  if (envelope.status !== "draft" && !isEnvelopeCorrectable(envelope)) {
+    return NextResponse.json(
+      { error: "Only draft or in-progress envelopes can be prepared." },
+      { status: 409 }
+    );
   }
 
   let pageSizes: Array<{ width: number; height: number }> = [{ width: 612, height: 792 }];
@@ -35,7 +39,7 @@ export async function GET(_request: Request, { params }: { params: Promise<{ id:
   if (envelope.bulkBatchId) {
     const envelopes = await readEnvelopes();
     bulkBatchCount = envelopes.filter(
-      (item) => item.bulkBatchId === envelope.bulkBatchId && item.status === "draft"
+      (item) => item.bulkBatchId === envelope.bulkBatchId && canReceiveBulkCorrection(item)
     ).length;
   }
 

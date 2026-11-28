@@ -21,6 +21,7 @@ export default function EnvelopeActions({
   canVoid,
   canDelete,
   canCorrect = false,
+  isBulkBatch = false,
   status,
   scheduledSendAt = null,
   scheduledTimezone = null,
@@ -31,6 +32,8 @@ export default function EnvelopeActions({
   canVoid: boolean;
   canDelete: boolean;
   canCorrect?: boolean;
+  /** Part of a bulk CSV send — Correct opens the whole batch. */
+  isBulkBatch?: boolean;
   status?: string;
   scheduledSendAt?: string | null;
   scheduledTimezone?: string | null;
@@ -94,7 +97,9 @@ export default function EnvelopeActions({
   async function correctEnvelope() {
     if (
       !window.confirm(
-        "Correct this envelope? You can fix emails, names, and fields, then send again. Old signing links stop working."
+        isBulkBatch
+          ? "Correct this bulk send? Replace the document once for everyone. Unsigned people keep the same link (no email). Anyone who already signed gets a notice to sign again. Continue?"
+          : "Correct this envelope? Replace the document and adjust fields. Unsigned people keep the same link. Anyone who already signed gets a notice to sign again. Continue?"
       )
     ) {
       return;
@@ -102,16 +107,23 @@ export default function EnvelopeActions({
     setBusy(true);
     setMessage("");
     try {
-      const { response, result } = await post(`/api/admin/envelopes/${envelopeId}/correct`);
+      const response = await fetch(`/api/admin/envelopes/${envelopeId}/correct`, { method: "POST" });
+      const result = (await response.json()) as {
+        error?: string;
+        envelopeId?: string;
+        bulkTotal?: number;
+      };
       if (!response.ok) {
         setMessage(result.error || "Could not correct.");
         return;
       }
       sessionStorage.setItem(
         "esign_notice",
-        "Correction started. Fix recipient emails or names if needed, then continue to Prepare and send again."
+        result.bulkTotal && result.bulkTotal > 1
+          ? `Bulk correction (${result.bulkTotal} contracts). Replace the document once — it applies to everyone. Same signing links; no resend.`
+          : "Correction started. Replace the document if needed, adjust fields, then Apply correction. Same signing link; no resend."
       );
-      router.push(`/documents/new?draft=${envelopeId}`);
+      router.push(`/documents/new?draft=${result.envelopeId || envelopeId}`);
       router.refresh();
     } catch {
       setMessage("Connection error.");

@@ -1,11 +1,17 @@
 import { NextResponse } from "next/server";
 import { canAccessOffice, canCreateEnvelopes, requireAdminApi } from "@/lib/auth";
+import {
+  bulkBatchSiblings,
+  canReceiveBulkCorrection,
+  isEnvelopeCorrectable,
+} from "@/lib/bulkBatch";
 import { addAuditEvent, readEnvelopes, writeEnvelopes } from "@/lib/store";
-import { revokeRecipientToken } from "@/lib/services/envelopeWorkflowService";
 
-const CORRECTABLE = new Set(["sent", "viewed", "scheduled"]);
-const DONE = new Set(["signed", "completed", "approved", "acknowledged"]);
-
+/**
+ * Open correction UI for an envelope (and its bulk batch).
+ * Keeps status + signing tokens so recipients keep the same link and see the
+ * corrected PDF without a new email.
+ */
 export async function POST(_request: Request, { params }: { params: Promise<{ id: string }> }) {
   const session = await requireAdminApi();
   if (!session) return NextResponse.json({ error: "Unauthorized." }, { status: 401 });
@@ -19,34 +25,21 @@ export async function POST(_request: Request, { params }: { params: Promise<{ id
   if (!envelope || !canAccessOffice(session, envelope.officeId)) {
     return NextResponse.json({ error: "Envelope not found." }, { status: 404 });
   }
-  if (!CORRECTABLE.has(envelope.status)) {
+  if (!isEnvelopeCorrectable(envelope)) {
     return NextResponse.json(
-      { error: "Only sent or in-progress envelopes can be corrected." },
+      { error: "Only sent, in-progress, or completed envelopes can be corrected." },
       { status: 409 }
     );
   }
 
-  const signedCount = envelope.recipients.filter((recipient) => DONE.has(recipient.status)).length;
-  if (signedCount > 0) {
-    return NextResponse.json(
-      { error: "Someone has already signed. Void this envelope and send a new one instead." },
-      { status: 409 }
-    );
-  }
-
-  envelope.status = "draft";
-  envelope.sentAt = null;
-  envelope.scheduledSendAt = null;
-  envelope.scheduledTimezone = null;
+  // Touch updatedAt so UIs refresh; do not revoke tokens or move to draft.
   envelope.updatedAt = new Date().toISOString();
 
-  for (const recipient of envelope.recipients) {
-    if (DONE.has(recipient.status)) continue;
-    recipient.status = "pending";
-    recipient.sentAt = null;
-    recipient.viewedAt = null;
-    recipient.activatedAt = null;
-    revokeRecipientToken(recipient);
+  let bulkTotal = 0;
+  if (envelope.bulkBatchId) {
+    bulkTotal =
+      1 +
+      bulkBatchSiblings(envelopes, envelope).filter(canReceiveBulkCorrection).length;
   }
 
   await writeEnvelopes(envelopes);
@@ -55,11 +48,19 @@ export async function POST(_request: Request, { params }: { params: Promise<{ id
     envelopeId: envelope.id,
     recipientId: null,
     type: "envelope_created",
-    message: `${session.name} opened envelope for correction`,
+    message:
+      bulkTotal > 1
+        ? `${session.name} opened in-place bulk correction (${bulkTotal} contracts, same signing links)`
+        : `${session.name} opened in-place correction (same signing link)`,
     ipAddress: null,
     userAgent: _request.headers.get("user-agent"),
-    metadata: { action: "correct" },
+    metadata: { action: "correct_inplace", bulkTotal },
   });
 
-  return NextResponse.json({ success: true, envelopeId: envelope.id });
+  return NextResponse.json({
+    success: true,
+    envelopeId: envelope.id,
+    inplace: true,
+    bulkTotal,
+  });
 }
