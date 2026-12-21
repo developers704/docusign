@@ -130,6 +130,56 @@ async function docxToText(bytes: Buffer) {
   return result.value.trim();
 }
 
+export const MAX_UPLOAD_FILES = 20;
+export const MAX_UPLOAD_SIZE = 20 * 1024 * 1024;
+
+/** Collect envelope uploads: `pdfFiles` (multi) first, then legacy `pdfFile`. */
+export function filesFromFormData(formData: FormData): File[] {
+  const many = formData.getAll("pdfFiles").filter((item): item is File => item instanceof File && item.size > 0);
+  if (many.length) return many;
+  const one = formData.get("pdfFile");
+  return one instanceof File && one.size > 0 ? [one] : [];
+}
+
+export async function mergePdfBuffers(buffers: Buffer[]) {
+  if (!buffers.length) throw new Error("No document provided.");
+  if (buffers.length === 1) return buffers[0];
+  const merged = await PDFDocument.create();
+  for (const bytes of buffers) {
+    const source = await PDFDocument.load(bytes);
+    const pages = await merged.copyPages(source, source.getPageIndices());
+    for (const page of pages) merged.addPage(page);
+  }
+  return Buffer.from(await merged.save());
+}
+
+export async function convertUploadsToMergedPdf(files: File[], title: string) {
+  if (!files.length) throw new Error("No document provided.");
+  if (files.length > MAX_UPLOAD_FILES) {
+    throw new Error(`You can upload up to ${MAX_UPLOAD_FILES} documents at once.`);
+  }
+  const pdfs: Buffer[] = [];
+  for (const file of files) {
+    if (file.size > MAX_UPLOAD_SIZE) {
+      throw new Error(`"${file.name}" is larger than 20 MB.`);
+    }
+    if (!detectSupportedUpload(file.name, file.type)) {
+      throw new Error(`Unsupported file type: ${file.name}. Upload PDF, Word (.docx), text (.txt), PNG, JPG, or JPEG.`);
+    }
+    const converted = await convertUploadToPdf({
+      bytes: Buffer.from(await file.arrayBuffer()),
+      fileName: file.name,
+      mimeType: file.type,
+      title,
+    });
+    pdfs.push(Buffer.from(converted.pdfBytes));
+  }
+  return {
+    bytes: await mergePdfBuffers(pdfs),
+    originalFileName: files.map((file) => file.name).join(" + "),
+  };
+}
+
 export async function convertUploadToPdf(input: {
   bytes: Buffer;
   fileName: string;
@@ -192,4 +242,5 @@ export async function convertUploadToPdf(input: {
 export const UPLOAD_ACCEPT =
   ".pdf,.docx,.txt,.png,.jpg,.jpeg,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,text/plain,image/png,image/jpeg";
 
-export const UPLOAD_HELP_TEXT = "Supported: PDF, Word (.docx), text (.txt), PNG, JPG. Max 20 MB.";
+export const UPLOAD_HELP_TEXT =
+  "Supported: PDF, Word (.docx), text (.txt), PNG, JPG. Max 20 MB each. Select multiple files to combine them in order.";

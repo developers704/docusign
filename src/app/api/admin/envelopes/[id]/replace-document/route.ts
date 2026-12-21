@@ -3,13 +3,11 @@ import path from "node:path";
 import { NextResponse } from "next/server";
 import { canAccessOffice, canCreateEnvelopes, requireAdminApi } from "@/lib/auth";
 import { syncBulkDraftDocument, writeEnvelopeOriginalPdf } from "@/lib/bulkBatchIo";
-import { convertUploadToPdf, detectSupportedUpload } from "@/lib/documentImport";
+import { convertUploadsToMergedPdf, filesFromFormData } from "@/lib/documentImport";
 import { addAuditEvent, readEnvelopes, writeEnvelopes } from "@/lib/store";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
-
-const MAX_UPLOAD_SIZE = 20 * 1024 * 1024;
 
 async function removeStoredFile(relativePath: string | null | undefined) {
   if (!relativePath) return;
@@ -45,33 +43,19 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
     return NextResponse.json({ error: "Invalid upload." }, { status: 400 });
   }
 
-  const pdfFile = formData.get("pdfFile");
-  if (!(pdfFile instanceof File) || pdfFile.size <= 0) {
+  const uploadedFiles = filesFromFormData(formData);
+  if (!uploadedFiles.length) {
     return NextResponse.json({ error: "Choose a document to upload." }, { status: 400 });
-  }
-  if (pdfFile.size > MAX_UPLOAD_SIZE) {
-    return NextResponse.json({ error: "Document must be 20 MB or smaller." }, { status: 400 });
-  }
-  if (!detectSupportedUpload(pdfFile.name, pdfFile.type)) {
-    return NextResponse.json(
-      { error: "Unsupported file type. Upload PDF, Word (.docx), text (.txt), PNG, JPG, or JPEG." },
-      { status: 400 }
-    );
   }
 
   try {
-    const converted = await convertUploadToPdf({
-      bytes: Buffer.from(await pdfFile.arrayBuffer()),
-      fileName: pdfFile.name,
-      mimeType: pdfFile.type,
-      title: envelope.title,
-    });
-    const fileBytes = Buffer.from(converted.pdfBytes);
+    const converted = await convertUploadsToMergedPdf(uploadedFiles, envelope.title);
+    const fileBytes = converted.bytes;
     const previousOriginal = envelope.originalPdfPath;
     const previousWorking = envelope.workingPdfPath;
     const previousSigned = envelope.signedPdfPath;
 
-    await writeEnvelopeOriginalPdf(envelope, fileBytes, pdfFile.name);
+    await writeEnvelopeOriginalPdf(envelope, fileBytes, converted.originalFileName);
     envelope.fields = [];
     envelope.pageAssignments = [];
     envelope.preparedAt = null;
@@ -83,7 +67,7 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
         envelopes,
         source: envelope,
         pdfBytes: fileBytes,
-        originalFileName: pdfFile.name,
+        originalFileName: converted.originalFileName,
       });
       for (const sibling of envelopes) {
         if (sibling.id === envelope.id || sibling.bulkBatchId !== envelope.bulkBatchId) continue;
@@ -110,7 +94,8 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
       userAgent: request.headers.get("user-agent"),
       metadata: {
         action: "replace-document",
-        fileName: pdfFile.name,
+        fileName: converted.originalFileName,
+        fileCount: uploadedFiles.length,
         bulkDocumentSynced,
       },
     });

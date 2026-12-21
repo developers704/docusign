@@ -8,7 +8,13 @@ import {
   soleSigner,
 } from "@/lib/bulkBatch";
 import { syncBulkDraftDocument, writeEnvelopeOriginalPdf } from "@/lib/bulkBatchIo";
-import { convertUploadToPdf, detectSupportedUpload } from "@/lib/documentImport";
+import {
+  convertUploadsToMergedPdf,
+  detectSupportedUpload,
+  filesFromFormData,
+  MAX_UPLOAD_FILES,
+  MAX_UPLOAD_SIZE,
+} from "@/lib/documentImport";
 import { createPolicyPdf } from "@/lib/pdf";
 import { actionToRecipientType, roleForSigningStep } from "@/lib/recipientFormUtils";
 import { resolveTemplatePdfForEnvelope } from "@/lib/services/templatePdfResolve";
@@ -16,7 +22,6 @@ import { createTemplateService } from "@/lib/services/templateService";
 import { addAuditEvent, getOfficeById, readEnvelopes, writeEnvelopes } from "@/lib/store";
 import type { RecipientRecord, RecipientType, WorkflowType } from "@/lib/types";
 
-const MAX_UPLOAD_SIZE = 20 * 1024 * 1024;
 const templateService = createTemplateService();
 
 type RecipientInput = {
@@ -136,7 +141,7 @@ export async function PATCH(request: Request, { params }: { params: Promise<{ id
   let documentMode: string | undefined;
   let documentText = "";
   let templateId = "";
-  let pdfFile: File | null = null;
+  let uploadedFiles: File[] = [];
 
   if (isMultipart) {
     const formData = await request.formData();
@@ -157,8 +162,7 @@ export async function PATCH(request: Request, { params }: { params: Promise<{ id
     documentMode = String(formData.get("documentMode") || "");
     documentText = String(formData.get("documentText") || "").trim();
     templateId = String(formData.get("templateId") || "").trim();
-    const file = formData.get("pdfFile");
-    if (file instanceof File && file.size > 0) pdfFile = file;
+    uploadedFiles = filesFromFormData(formData);
   } else {
     const body = (await request.json()) as {
       title?: string;
@@ -215,20 +219,25 @@ export async function PATCH(request: Request, { params }: { params: Promise<{ id
   let documentReplaced = false;
   let bulkDocumentSynced = 0;
   const wantsReplace =
-    Boolean(pdfFile) ||
+    uploadedFiles.length > 0 ||
     documentMode === "write" ||
     documentMode === "template" ||
-    (documentMode === "upload" && Boolean(pdfFile));
+    (documentMode === "upload" && uploadedFiles.length > 0);
 
   if (wantsReplace) {
     const office = await getOfficeById(envelope.officeId);
     if (!office) return NextResponse.json({ error: "Office not found." }, { status: 404 });
 
-    if (pdfFile && pdfFile.size > MAX_UPLOAD_SIZE) {
-      return NextResponse.json({ error: "File is too large (max 20 MB)." }, { status: 400 });
+    if (uploadedFiles.length > MAX_UPLOAD_FILES) {
+      return NextResponse.json({ error: `You can upload up to ${MAX_UPLOAD_FILES} documents at once.` }, { status: 400 });
     }
-    if (pdfFile && !detectSupportedUpload(pdfFile.name, pdfFile.type)) {
-      return NextResponse.json({ error: "Unsupported file type." }, { status: 400 });
+    for (const file of uploadedFiles) {
+      if (file.size > MAX_UPLOAD_SIZE) {
+        return NextResponse.json({ error: `"${file.name}" is too large (max 20 MB).` }, { status: 400 });
+      }
+      if (!detectSupportedUpload(file.name, file.type)) {
+        return NextResponse.json({ error: "Unsupported file type." }, { status: 400 });
+      }
     }
 
     const baseTitle = (envelope.bulkBaseTitle || envelope.title || "Contract").trim();
@@ -236,15 +245,10 @@ export async function PATCH(request: Request, { params }: { params: Promise<{ id
     let originalFileName = envelope.originalFileName || "document.pdf";
 
     try {
-      if (pdfFile) {
-        const converted = await convertUploadToPdf({
-          bytes: Buffer.from(await pdfFile.arrayBuffer()),
-          fileName: pdfFile.name,
-          mimeType: pdfFile.type,
-          title: baseTitle,
-        });
-        pdfBytes = Buffer.from(converted.pdfBytes);
-        originalFileName = pdfFile.name;
+      if (uploadedFiles.length) {
+        const converted = await convertUploadsToMergedPdf(uploadedFiles, baseTitle);
+        pdfBytes = converted.bytes;
+        originalFileName = converted.originalFileName;
       } else if (documentMode === "template" && templateId) {
         const selectedTemplate = await templateService.getById(templateId);
         if (!selectedTemplate) {

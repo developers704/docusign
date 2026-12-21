@@ -7,7 +7,7 @@ import RecipientList from "@/components/envelope/RecipientList";
 import { Icon } from "@/components/Icons";
 import DocumentPreviewModal from "@/components/templates/DocumentPreviewModal";
 import TemplateDocumentCard from "@/components/templates/TemplateDocumentCard";
-import { UPLOAD_ACCEPT, UPLOAD_HELP_TEXT } from "@/lib/documentImport";
+import { MAX_UPLOAD_FILES, UPLOAD_ACCEPT, UPLOAD_HELP_TEXT } from "@/lib/documentImport";
 import { REMINDER_FREQUENCY_OPTIONS } from "@/lib/categoryConstants";
 import CategoryPicker from "@/components/CategoryPicker";
 import { invalidatePdfCache } from "@/components/PdfPageCanvas";
@@ -110,7 +110,8 @@ export default function NewEnvelopeForm({
     initialTemplate?.documents?.some((doc) => doc.filePath) ? "template" : "upload"
   );
   const [documentText, setDocumentText] = useState(initialTemplate?.content || "");
-  const [uploadedFile, setUploadedFile] = useState<File | null>(null);
+  const [uploadedFiles, setUploadedFiles] = useState<File[]>([]);
+  const [dragOver, setDragOver] = useState(false);
   const [title, setTitle] = useState(
     editEnvelope?.bulkBaseTitle || editEnvelope?.title || initialTemplate?.title || ""
   );
@@ -191,7 +192,7 @@ export default function NewEnvelopeForm({
     setEnvelopeMessage(template.message);
     setEmailSubject(`Complete with Valliani: ${template.title}`);
     setDocumentText(template.content || "");
-    setUploadedFile(null);
+    setUploadedFiles([]);
     setDocumentMode(template.documents?.some((doc) => doc.filePath) ? "template" : "write");
     setCategory(template.category || "");
     if (!bulkMode) {
@@ -233,7 +234,7 @@ export default function NewEnvelopeForm({
     if (documentMode === "write" && documentText.trim().length < 20) {
       return "Write at least 20 characters of contract content.";
     }
-    if (documentMode === "upload" && !uploadedFile) {
+    if (documentMode === "upload" && uploadedFiles.length === 0) {
       return "Upload a document or choose Write / Use a template.";
     }
     return null;
@@ -256,13 +257,37 @@ export default function NewEnvelopeForm({
     setCategory(name);
   }
 
-  async function replaceDraftDocument(file: File) {
-    if (!editEnvelope) return;
+  function addUploadedFiles(fileList: FileList | File[] | null) {
+    if (!fileList) return;
+    const incoming = Array.from(fileList).filter((file) => file.size > 0);
+    if (!incoming.length) return;
+    setUploadedFiles((current) => {
+      const next = [...current];
+      for (const file of incoming) {
+        if (next.length >= MAX_UPLOAD_FILES) break;
+        const exists = next.some(
+          (item) => item.name === file.name && item.size === file.size && item.lastModified === file.lastModified
+        );
+        if (!exists) next.push(file);
+      }
+      return next;
+    });
+    setDocumentMode("upload");
+    setReplaceDocument(true);
+  }
+
+  function appendPdfFiles(formData: FormData, files: File[]) {
+    for (const file of files) formData.append("pdfFiles", file);
+    if (files[0]) formData.set("pdfFile", files[0]);
+  }
+
+  async function replaceDraftDocument(files: File[]) {
+    if (!editEnvelope || !files.length) return;
     setReplacingDoc(true);
     setMessage("");
     try {
       const formData = new FormData();
-      formData.set("pdfFile", file);
+      appendPdfFiles(formData, files);
       const response = await fetch(`/api/admin/envelopes/${editEnvelope.id}/replace-document`, {
         method: "POST",
         body: formData,
@@ -276,14 +301,14 @@ export default function NewEnvelopeForm({
         setMessage(result.error || "Could not replace document.");
         return;
       }
-      setEditFileName(result.originalFileName || file.name);
+      setEditFileName(result.originalFileName || files.map((file) => file.name).join(" + "));
       const nextSrc =
         result.documentSrc ||
         `/api/admin/envelopes/${editEnvelope.id}/document?source=original&t=${Date.now()}`;
       setEditDocumentSrc(nextSrc);
       invalidatePdfCache(`/api/admin/envelopes/${editEnvelope.id}/document`);
       setReplaceDocument(false);
-      setUploadedFile(null);
+      setUploadedFiles([]);
       setNotice(
         isBulkEdit
           ? "Document replaced for this bulk send. Signature fields were cleared — place them again on Next."
@@ -407,7 +432,7 @@ export default function NewEnvelopeForm({
           formData.set("documentMode", documentMode);
           formData.set("documentText", documentText);
           if (templateId) formData.set("templateId", templateId);
-          if (documentMode === "upload" && uploadedFile) formData.set("pdfFile", uploadedFile);
+          if (documentMode === "upload" && uploadedFiles.length) appendPdfFiles(formData, uploadedFiles);
         }
         const response = await fetch(`/api/admin/envelopes/${editEnvelope.id}/draft`, {
           method: "PATCH",
@@ -470,8 +495,8 @@ export default function NewEnvelopeForm({
     formData.set("documentText", documentText);
     if (bulkMode) formData.set("bulkSend", "1");
     if (templateId) formData.set("templateId", templateId);
-    if (documentMode === "upload" && uploadedFile) {
-      formData.set("pdfFile", uploadedFile);
+    if (documentMode === "upload" && uploadedFiles.length) {
+      appendPdfFiles(formData, uploadedFiles);
     }
 
     setLoading(true);
@@ -638,23 +663,38 @@ export default function NewEnvelopeForm({
                   <p className="text-[12px] font-semibold text-[#4c00ff]">Uploading new document…</p>
                 ) : (
                   <p className="text-[11px] text-[#888]">
-                    PDF, Word, TXT, PNG, or JPG. Changing the file clears old signature fields.
+                    PDF, Word, TXT, PNG, or JPG. Select multiple files to combine them. Changing the file clears old signature fields.
                   </p>
                 )}
                 <input
                   ref={replaceFileRef}
                   type="file"
                   accept={UPLOAD_ACCEPT}
+                  multiple
                   className="hidden"
                   onChange={(event) => {
-                    const file = event.target.files?.[0];
-                    if (file) void replaceDraftDocument(file);
+                    const files = Array.from(event.target.files || []).filter((file) => file.size > 0);
+                    if (files.length) void replaceDraftDocument(files);
                   }}
                 />
               </div>
             ) : (
               <>
-                <div className="relative flex min-h-[140px] flex-col items-center justify-center rounded-[2px] border border-[#d8d8d8] bg-[#f7f7f7] px-6 py-8 text-center">
+                <div
+                  className={`relative flex min-h-[140px] flex-col items-center justify-center rounded-[2px] border px-6 py-8 text-center ${
+                    dragOver ? "border-[#4c00ff] bg-[#f0ebff]" : "border-[#d8d8d8] bg-[#f7f7f7]"
+                  }`}
+                  onDragOver={(event) => {
+                    event.preventDefault();
+                    setDragOver(true);
+                  }}
+                  onDragLeave={() => setDragOver(false)}
+                  onDrop={(event) => {
+                    event.preventDefault();
+                    setDragOver(false);
+                    addUploadedFiles(event.dataTransfer.files);
+                  }}
+                >
                   <Icon name="upload" className="h-7 w-7 text-[#4c00ff]" />
                   <div className="mt-3 text-[14px] text-[#333]">
                     Drop your files here or{" "}
@@ -708,17 +748,45 @@ export default function NewEnvelopeForm({
                     ref={fileRef}
                     type="file"
                     accept={UPLOAD_ACCEPT}
+                    multiple
                     className="hidden"
                     onChange={(event) => {
-                      setUploadedFile(event.target.files?.[0] || null);
-                      setDocumentMode("upload");
+                      addUploadedFiles(event.target.files);
+                      event.target.value = "";
                     }}
                   />
-                  {uploadedFile && (
-                    <p className="mt-3 text-[12px] font-semibold text-emerald-700">
-                      Selected: {uploadedFile.name}
-                    </p>
+                  {uploadedFiles.length > 0 && (
+                    <ul className="mt-3 w-full max-w-md space-y-1 text-left">
+                      {uploadedFiles.map((file, index) => (
+                        <li
+                          key={`${file.name}-${file.size}-${file.lastModified}`}
+                          className="flex items-center justify-between gap-2 rounded-[2px] border border-[#e4e4e4] bg-white px-3 py-1.5 text-[12px]"
+                        >
+                          <span className="truncate font-semibold text-emerald-700">
+                            {index + 1}. {file.name}
+                          </span>
+                          <button
+                            type="button"
+                            className="shrink-0 text-[12px] font-semibold text-[#4c00ff] hover:underline"
+                            onClick={() =>
+                              setUploadedFiles((current) => current.filter((_, itemIndex) => itemIndex !== index))
+                            }
+                          >
+                            Remove
+                          </button>
+                        </li>
+                      ))}
+                    </ul>
                   )}
+                  {uploadedFiles.length > 0 && uploadedFiles.length < MAX_UPLOAD_FILES ? (
+                    <button
+                      type="button"
+                      className="mt-2 text-[12px] font-semibold text-[#4c00ff] hover:underline"
+                      onClick={() => fileRef.current?.click()}
+                    >
+                      Add more files
+                    </button>
+                  ) : null}
                   <p className="mt-2 text-[11px] text-[#888]">{UPLOAD_HELP_TEXT}</p>
                 </div>
 

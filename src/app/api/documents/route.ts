@@ -5,7 +5,13 @@ import { NextResponse } from "next/server";
 import { canAccessOffice, canCreateEnvelopes, requireAdminApi } from "@/lib/auth";
 import { sendSignatureRequestEmail } from "@/lib/email";
 import { createPolicyPdf } from "@/lib/pdf";
-import { convertUploadToPdf, detectSupportedUpload } from "@/lib/documentImport";
+import {
+  convertUploadsToMergedPdf,
+  detectSupportedUpload,
+  filesFromFormData,
+  MAX_UPLOAD_FILES,
+  MAX_UPLOAD_SIZE,
+} from "@/lib/documentImport";
 import { consumeRateLimit } from "@/lib/rateLimit";
 import {
   addAuditEvent,
@@ -31,7 +37,6 @@ import { roleForSigningStep } from "@/lib/recipientFormUtils";
 const templateService = createTemplateService();
 
 export const runtime = "nodejs";
-const MAX_UPLOAD_SIZE = 20 * 1024 * 1024;
 
 type RecipientInput = {
   id?: string;
@@ -234,7 +239,7 @@ export async function POST(request: Request) {
     const bulkSend = formData.get("bulkSend") === "1" || formData.get("bulk") === "1";
     const documentMode = String(formData.get("documentMode") || "upload");
     const documentText = String(formData.get("documentText") || "").trim();
-    const pdfFile = formData.get("pdfFile");
+    const uploadedFiles = filesFromFormData(formData);
     let recipientInputs: RecipientInput[] = [];
     try {
       recipientInputs = JSON.parse(String(formData.get("recipients") || "[]")) as RecipientInput[];
@@ -261,7 +266,7 @@ export async function POST(request: Request) {
       }
     }
 
-    const hasUploadedFile = pdfFile instanceof File && pdfFile.size > 0;
+    const hasUploadedFile = uploadedFiles.length > 0;
     const hasTemplateDocuments = Boolean(selectedTemplate?.documents?.some((doc) => doc.filePath));
     const wantsWrite = documentMode === "write";
     const wantsTemplateDocs = documentMode === "template" || (!hasUploadedFile && !wantsWrite && hasTemplateDocuments);
@@ -275,11 +280,19 @@ export async function POST(request: Request) {
     if (wantsTemplateDocs && !hasTemplateDocuments) {
       return NextResponse.json({ error: "Selected template has no uploaded documents." }, { status: 400 });
     }
-    if (hasUploadedFile && pdfFile.size > MAX_UPLOAD_SIZE) {
-      return NextResponse.json({ error: "Document must be 20 MB or smaller." }, { status: 400 });
+    if (uploadedFiles.length > MAX_UPLOAD_FILES) {
+      return NextResponse.json({ error: `You can upload up to ${MAX_UPLOAD_FILES} documents at once.` }, { status: 400 });
     }
-    if (hasUploadedFile && !detectSupportedUpload(pdfFile.name, pdfFile.type)) {
-      return NextResponse.json({ error: "Unsupported file type. Upload PDF, Word (.docx), text (.txt), PNG, JPG, or JPEG." }, { status: 400 });
+    for (const file of uploadedFiles) {
+      if (file.size > MAX_UPLOAD_SIZE) {
+        return NextResponse.json({ error: `"${file.name}" must be 20 MB or smaller.` }, { status: 400 });
+      }
+      if (!detectSupportedUpload(file.name, file.type)) {
+        return NextResponse.json(
+          { error: "Unsupported file type. Upload PDF, Word (.docx), text (.txt), PNG, JPG, or JPEG." },
+          { status: 400 }
+        );
+      }
     }
 
     const cleaned: CleanedRecipient[] = recipientInputs
@@ -330,14 +343,9 @@ export async function POST(request: Request) {
 
     async function resolveSharedPdfBytes(recipientsForPdf: CleanedRecipient[]) {
       if (hasUploadedFile) {
-        const converted = await convertUploadToPdf({
-          bytes: Buffer.from(await (pdfFile as File).arrayBuffer()),
-          fileName: (pdfFile as File).name,
-          mimeType: (pdfFile as File).type,
-          title,
-        });
-        uploadedOriginalName = (pdfFile as File).name;
-        return Buffer.from(converted.pdfBytes);
+        const converted = await convertUploadsToMergedPdf(uploadedFiles, title);
+        uploadedOriginalName = converted.originalFileName;
+        return converted.bytes;
       }
       if ((wantsTemplateDocs || (wantsWrite && hasTemplateDocuments && documentText.length < 20)) && selectedTemplate) {
         const resolved = await resolveTemplatePdfForEnvelope({
